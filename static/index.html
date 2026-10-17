@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Application Integrity Analyzer</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <main class="shell">
+    <section class="hero">
+      <div class="eyebrow">Prototype v0.1</div>
+      <h1>Application Integrity Analyzer</h1>
+      <p>
+        Upload a source-code project as a ZIP file. The current prototype safely
+        receives and extracts the project before analysis.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>Upload Project</h2>
+      <p class="muted">Accepted format: .zip</p>
+
+      <label class="dropzone" for="projectZip">
+        <span class="drop-title">Choose a project ZIP</span>
+        <span id="selectedFile">No file selected</span>
+        <input id="projectZip" type="file" accept=".zip,application/zip" />
+      </label>
+
+      <button id="uploadButton" type="button">Upload Project</button>
+
+      <div id="status" class="status hidden"></div>
+    </section>
+
+    <section id="results" class="card hidden">
+      <div class="result-header">
+        <div>
+          <div class="eyebrow">Upload Result</div>
+          <h2 id="projectName">Project</h2>
+        </div>
+        <div class="metric">
+          <span id="fileCount">0</span>
+          <small>Files received</small>
+        </div>
+      </div>
+
+      <div class="notice">
+        Project ingestion and static cross-layer analysis completed successfully.
+      </div>
+
+      <h3>Detected file types</h3>
+      <div id="extensions" class="chips"></div>
+
+      <h3>Project files</h3>
+      <div id="fileList" class="file-list"></div>
+    </section>
+  </main>
+  <h3>Code Analysis</h3>
+
+<div id="analysisSummary" class="notice">
+  No analysis available yet.
+</div>
+
+<div id="findings"></div>
+
+  <script src="/static/app.js?v=3"></script>
+</body>
+</html>
