@@ -1,6 +1,6 @@
 import re
 from difflib import SequenceMatcher
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 # Files currently supported by our first analyzer
@@ -153,7 +153,40 @@ def extract_frontend_calls(
 # ---------------------------------------------------------
 # BACKEND ROUTE EXTRACTION
 # ---------------------------------------------------------
+COMMONJS_IMPORT_PATTERN = re.compile(
+    r"""
+    (?:const|let|var)\s+
+    ([A-Za-z_$][A-Za-z0-9_$]*)
+    \s*=\s*
+    require\(
+        \s*["']([^"']+)["']\s*
+    \)
+    """,
+    re.VERBOSE,
+)
 
+
+ES_IMPORT_PATTERN = re.compile(
+    r"""
+    import\s+
+    ([A-Za-z_$][A-Za-z0-9_$]*)
+    \s+from\s+
+    ["']([^"']+)["']
+    """,
+    re.VERBOSE,
+)
+
+
+ROUTER_MOUNT_PATTERN = re.compile(
+    r"""
+    (?:app|router)\.use
+    \(
+        \s*["']([^"']*)["']
+        \s*,\s*
+        ([A-Za-z_$][A-Za-z0-9_$]*)
+    """,
+    re.VERBOSE,
+)
 def extract_backend_routes(
     content: str,
     file_path: str
