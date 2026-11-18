@@ -284,3 +284,193 @@ def test_findings_have_canonical_evidence_schema(tmp_path):
     assert evidence["file"].endswith("Missing.tsx")
     assert evidence["line"] >= 1
     assert "axios.get" in evidence["snippet"]
+
+
+def test_hardcoded_success_handler_is_flagged_as_possible_hollow(tmp_path):
+    project = tmp_path / "hollow-handler"
+    project.mkdir()
+
+    (project / "server.js").write_text(
+        '''
+const express = require("express");
+const app = express();
+
+app.post("/api/register", (req, res) => {
+    res.json({ success: true });
+});
+'''
+    )
+
+    result = analyze_project(project)
+
+    hollow_findings = [
+        finding
+        for finding in result["findings"]
+        if finding["category"] == "POSSIBLE_HOLLOW_IMPLEMENTATION"
+    ]
+
+    assert len(hollow_findings) == 1
+
+    finding = hollow_findings[0]
+
+    assert finding["ruleId"] == "MOCK-001"
+    assert finding["confidence"] == "LIKELY"
+    assert finding["severity"] == "MEDIUM"
+    assert finding["evidence"][0]["file"] == "server.js"
+
+
+def test_handler_with_meaningful_operation_is_not_flagged_as_hollow(tmp_path):
+    project = tmp_path / "real-handler"
+    project.mkdir()
+
+    (project / "server.js").write_text(
+        '''
+const express = require("express");
+const app = express();
+
+app.post("/api/register", async (req, res) => {
+    await userService.register(req.body);
+    res.json({ success: true });
+});
+'''
+    )
+
+    result = analyze_project(project)
+
+    hollow_findings = [
+        finding
+        for finding in result["findings"]
+        if finding["category"] == "POSSIBLE_HOLLOW_IMPLEMENTATION"
+    ]
+
+    assert hollow_findings == []
+
+
+def test_findings_have_canonical_evidence_schema(tmp_path):
+    project = make_project(tmp_path)
+
+    (project / "src" / "Missing.tsx").write_text(
+        'axios.get("/api/missing", {});\n'
+    )
+
+    result = analyze_project(project)
+
+    finding = next(
+        item
+        for item in result["findings"]
+        if item["category"] == "API_ROUTE_MISMATCH"
+        and item["frontend"]["path"] == "/api/missing"
+    )
+
+    assert finding["id"].startswith("F-")
+    assert finding["confidence"] == "VERIFIED"
+
+    assert finding["expected"]["method"] == "GET"
+    assert finding["expected"]["path"] == "/api/missing"
+
+    assert finding["observed"]["kind"] == "NO_COMPATIBLE_ROUTE"
+
+    assert isinstance(finding["evidence"], list)
+    assert len(finding["evidence"]) >= 1
+
+    evidence = finding["evidence"][0]
+
+    assert evidence["role"] == "FRONTEND_REQUEST"
+    assert evidence["file"].endswith("Missing.tsx")
+    assert evidence["line"] >= 1
+    assert "axios.get" in evidence["snippet"]
+
+
+def test_named_route_handler_is_resolved_across_files(tmp_path):
+    project = tmp_path / "handler-mapping"
+
+    frontend = project / "frontend"
+    backend = project / "backend"
+    routes = backend / "routes"
+    controllers = backend / "controllers"
+
+    frontend.mkdir(parents=True)
+    routes.mkdir(parents=True)
+    controllers.mkdir(parents=True)
+
+    (frontend / "Register.jsx").write_text(
+        '''
+import axios from "axios";
+
+export async function register(data) {
+    return axios.post("/api/register", data);
+}
+'''
+    )
+
+    (backend / "server.js").write_text(
+        '''
+const express = require("express");
+const authRouter = require("./routes/authRoutes");
+
+const app = express();
+
+app.use("/api", authRouter);
+'''
+    )
+
+    (routes / "authRoutes.js").write_text(
+        '''
+const express = require("express");
+const router = express.Router();
+
+const {
+    registerUser
+} = require("../controllers/authController");
+
+router.post("/register", registerUser);
+
+module.exports = router;
+'''
+    )
+
+    (controllers / "authController.js").write_text(
+        '''
+async function registerUser(req, res) {
+    await userService.register(req.body);
+
+    res.json({
+        success: true
+    });
+}
+
+module.exports = {
+    registerUser
+};
+'''
+    )
+
+    result = analyze_project(project)
+
+    assert result["matched"] == 1
+
+    handlers = result["handlerArtifacts"]
+
+    register_handler = next(
+        handler
+        for handler in handlers
+        if handler["name"] == "registerUser"
+    )
+
+    assert register_handler["file"].endswith(
+        "backend/controllers/authController.js"
+    )
+
+    assert register_handler["line"] >= 1
+
+    relationships = result["relationships"]
+
+    handled_by = next(
+        relationship
+        for relationship in relationships
+        if relationship["type"] == "HANDLED_BY"
+    )
+
+    assert handled_by["handler"] == "registerUser"
+    assert handled_by["method"] == "POST"
+    assert handled_by["path"] == "/api/register"

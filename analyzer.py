@@ -73,6 +73,7 @@ SILENT_DIRS = {"__MACOSX", "__pycache__"}
 RULE_IDS = {
     "API_ROUTE_MISMATCH": "API-001",
     "HTTP_METHOD_MISMATCH": "API-002",
+    "POSSIBLE_HOLLOW_IMPLEMENTATION": "MOCK-001",
 }
 REQUEST_SCOPE_LOCAL = "LOCAL"
 REQUEST_SCOPE_EXTERNAL = "EXTERNAL"
@@ -90,13 +91,14 @@ CAPABILITIES = {
         {"id": "CHAIN-001", "name": "Feature chain has a missing link", "status": "planned"},
         {"id": "DB-001", "name": "Handler never reaches a supported database operation", "status": "planned"},
         {"id": "AUTH-001", "name": "Protected backend operation has no authorization guard", "status": "planned"},
-        {"id": "MOCK-001", "name": "Hard-coded or simulated implementation", "status": "planned"},
+        {"id": "MOCK-001", "name": "Possible hollow implementation", "status": "implemented"},
         {"id": "SEC-001", "name": "Selected static security violations", "status": "planned"},
     ],
     "features": [
         {"name": "ZIP upload with path-traversal protection", "status": "implemented"},
         {"name": "axios and fetch call extraction (.js .jsx .ts .tsx)", "status": "implemented"},
         {"name": "Express route extraction (app.* and router.*)", "status": "implemented"},
+        {"name": "Named Express route-to-handler resolution", "status": "implemented"},
         {"name": "Method + path matching with related-route suggestion", "status": "implemented"},
         {"name": "Dependency and build folders skipped", "status": "implemented"},
         {"name": "Mounted router resolution (app.use prefix + router path)", "status": "implemented"},
@@ -185,6 +187,66 @@ AXIOS_CREATE_PATTERN = re.compile(
 AXIOS_BASE_URL_PATTERN = re.compile(
     r"""baseURL\s*:\s*
         ["'`]([^"'`]+)["'`]""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+
+EXPRESS_INLINE_HANDLER_PATTERN = re.compile(
+    r"""(?:app|router)\.
+        (get|post|put|delete|patch)
+        \s*\(\s*
+        ["'`]([^"'`]+)["'`]
+        \s*,\s*
+        (?:async\s+)?
+        \([^)]*\)
+        \s*=>\s*
+        \{
+        (?P<body>.*?)
+        \}
+        \s*\)
+    """,
+    re.IGNORECASE | re.VERBOSE | re.DOTALL,
+)
+
+
+
+NAMED_ROUTE_HANDLER_PATTERN = re.compile(
+    r"""(?:app|router)\.
+        (get|post|put|delete|patch)
+        \s*\(\s*
+        ["'`]([^"'`]+)["'`]
+        \s*,\s*
+        ([A-Za-z_$][\w$]*)
+        \s*\)
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+FUNCTION_DECLARATION_PATTERN = re.compile(
+    r"""(?:async\s+)?
+        function\s+
+        ([A-Za-z_$][\w$]*)
+        \s*\(
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+DESTRUCTURED_REQUIRE_PATTERN = re.compile(
+    r"""(?:const|let|var)\s*
+        \{\s*([^}]+)\s*\}
+        \s*=\s*
+        require\(\s*["']([^"']+)["']\s*\)
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+NAMED_ES_IMPORT_PATTERN = re.compile(
+    r"""import\s*
+        \{\s*([^}]+)\s*\}
+        \s*from\s*
+        ["']([^"']+)["']
+    """,
     re.IGNORECASE | re.VERBOSE,
 )
 
@@ -948,6 +1010,268 @@ def compare_calls_and_routes(
     }
 
 
+
+def detect_hollow_implementations(
+    contents: dict[str, str],
+    starting_index: int = 1,
+) -> list[dict]:
+    """
+    Detect conservative examples of handlers that appear to
+    immediately return a hard-coded success response without
+    performing a meaningful operation.
+
+    This is intentionally heuristic, therefore confidence is LIKELY.
+    """
+
+    findings = []
+
+    meaningful_markers = (
+        "await ",
+        "service.",
+        "repository.",
+        "model.",
+        "prisma.",
+        "mongoose.",
+        "db.",
+        ".save(",
+        ".create(",
+        ".update(",
+        ".delete(",
+        "fetch(",
+        "axios.",
+    )
+
+    for file_path, content in contents.items():
+
+        for match in EXPRESS_INLINE_HANDLER_PATTERN.finditer(
+            content
+        ):
+            method = match.group(1).upper()
+            route_path = match.group(2)
+            body = match.group("body") or ""
+
+            lowered = body.lower()
+
+            hardcoded_success = (
+                "res.json" in lowered
+                and (
+                    "success: true" in lowered
+                    or '"success": true' in lowered
+                    or "'success': true" in lowered
+                )
+            )
+
+            if not hardcoded_success:
+                continue
+
+            has_meaningful_operation = any(
+                marker.lower() in lowered
+                for marker in meaningful_markers
+            )
+
+            if has_meaningful_operation:
+                continue
+
+            finding_number = (
+                starting_index + len(findings)
+            )
+
+            finding_id = (
+                f"F-{finding_number:03d}"
+            )
+
+            evidence = {
+                "role": "BACKEND_HANDLER",
+                "file": file_path,
+                "line": get_line_number(
+                    content,
+                    match.start(),
+                ),
+                "snippet": get_line_text(
+                    content,
+                    match.start(),
+                ),
+                "method": method,
+                "path": route_path,
+            }
+
+            findings.append(
+                {
+                    "id": finding_id,
+                    "ruleId": RULE_IDS[
+                        "POSSIBLE_HOLLOW_IMPLEMENTATION"
+                    ],
+                    "category": (
+                        "POSSIBLE_HOLLOW_IMPLEMENTATION"
+                    ),
+                    "severity": "MEDIUM",
+                    "confidence": "LIKELY",
+                    "status": "LIKELY_FINDING",
+
+                    "message": (
+                        "The backend handler appears to return "
+                        "a hard-coded success response without "
+                        "a supported meaningful operation."
+                    ),
+
+                    "expected": {
+                        "kind": (
+                            "MEANINGFUL_HANDLER_OPERATION"
+                        ),
+                        "method": method,
+                        "path": route_path,
+                    },
+
+                    "observed": {
+                        "kind": (
+                            "HARDCODED_SUCCESS_RESPONSE"
+                        ),
+                    },
+
+                    "evidence": [evidence],
+                }
+            )
+
+    return findings
+
+
+
+def extract_named_route_handlers(
+    content: str,
+    file_path: str,
+) -> list[dict]:
+    """Extract Express routes that point to named handlers."""
+
+    handlers = []
+
+    for match in NAMED_ROUTE_HANDLER_PATTERN.finditer(
+        content
+    ):
+        handlers.append(
+            {
+                "type": "route_handler_reference",
+                "method": match.group(1).upper(),
+                "path": match.group(2),
+                "handler": match.group(3),
+                "file": file_path,
+                "line": get_line_number(
+                    content,
+                    match.start(),
+                ),
+                "snippet": get_line_text(
+                    content,
+                    match.start(),
+                ),
+            }
+        )
+
+    return handlers
+
+
+def extract_handler_artifacts(
+    content: str,
+    file_path: str,
+) -> list[dict]:
+    """Extract named function declarations."""
+
+    artifacts = []
+
+    for match in FUNCTION_DECLARATION_PATTERN.finditer(
+        content
+    ):
+        artifacts.append(
+            {
+                "type": "FUNCTION",
+                "name": match.group(1),
+                "file": file_path,
+                "line": get_line_number(
+                    content,
+                    match.start(),
+                ),
+                "snippet": get_line_text(
+                    content,
+                    match.start(),
+                ),
+            }
+        )
+
+    return artifacts
+
+
+def extract_named_handler_imports(
+    content: str,
+) -> dict[str, dict]:
+    """
+    Map a local imported symbol to its source module.
+
+    Supports:
+      const { registerUser } = require("./controller")
+      import { registerUser } from "./controller"
+    """
+
+    imports = {}
+
+    for match in DESTRUCTURED_REQUIRE_PATTERN.finditer(
+        content
+    ):
+        symbols = match.group(1)
+        specifier = match.group(2)
+
+        for raw_symbol in symbols.split(","):
+            item = raw_symbol.strip()
+
+            if not item:
+                continue
+
+            if ":" in item:
+                exported, local = (
+                    part.strip()
+                    for part in item.split(":", 1)
+                )
+            else:
+                exported = item
+                local = item
+
+            imports[local] = {
+                "specifier": specifier,
+                "exportedName": exported,
+            }
+
+
+    for match in NAMED_ES_IMPORT_PATTERN.finditer(
+        content
+    ):
+        symbols = match.group(1)
+        specifier = match.group(2)
+
+        for raw_symbol in symbols.split(","):
+            item = raw_symbol.strip()
+
+            if not item:
+                continue
+
+            parts = re.split(
+                r"\s+as\s+",
+                item,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )
+
+            exported = parts[0].strip()
+
+            if len(parts) == 2:
+                local = parts[1].strip()
+            else:
+                local = exported
+
+            imports[local] = {
+                "specifier": specifier,
+                "exportedName": exported,
+            }
+
+    return imports
+
+
 # ---------------------------------------------------------
 # MAIN PROJECT ANALYSIS FUNCTION
 # ---------------------------------------------------------
@@ -995,6 +1319,10 @@ def analyze_project(
     imports_by_file = {}
     mounts_by_file = {}
 
+    route_handlers_by_file = {}
+    handler_imports_by_file = {}
+    handler_artifacts = []
+
 
     for relative_path, content in contents.items():
 
@@ -1020,10 +1348,32 @@ def analyze_project(
             extract_router_mounts(content)
         )
 
+        route_handlers_by_file[relative_path] = (
+            extract_named_route_handlers(
+                content,
+                relative_path,
+            )
+        )
+
+        handler_imports_by_file[relative_path] = (
+            extract_named_handler_imports(
+                content
+            )
+        )
+
+        handler_artifacts.extend(
+            extract_handler_artifacts(
+                content,
+                relative_path,
+            )
+        )
+
 
     known_files = set(contents)
 
     mounted_child_files = set()
+
+    mounted_prefixes_by_file = {}
 
     resolved_routes = []
 
@@ -1064,6 +1414,13 @@ def analyze_project(
 
             mounted_child_files.add(
                 child_file
+            )
+
+            mounted_prefixes_by_file.setdefault(
+                child_file,
+                []
+            ).append(
+                mount["prefix"]
             )
 
             for child_route in child_routes:
@@ -1128,9 +1485,144 @@ def analyze_project(
     )
 
 
+    # -----------------------------------------------------
+    # DIGITAL TWIN: ROUTE -> HANDLER
+    # -----------------------------------------------------
+
+    relationships = []
+
+    handler_lookup = {
+        (
+            artifact["file"],
+            artifact["name"],
+        ): artifact
+        for artifact in handler_artifacts
+    }
+
+
+    for route_file, handler_refs in (
+        route_handlers_by_file.items()
+    ):
+
+        imported_handlers = (
+            handler_imports_by_file.get(
+                route_file,
+                {},
+            )
+        )
+
+        for reference in handler_refs:
+
+            handler_name = reference["handler"]
+
+            source_file = route_file
+            target_name = handler_name
+
+            imported = imported_handlers.get(
+                handler_name
+            )
+
+            if imported:
+                resolved_file = resolve_local_module(
+                    project_dir,
+                    route_file,
+                    imported["specifier"],
+                    known_files,
+                )
+
+                if resolved_file:
+                    source_file = resolved_file
+                    target_name = imported[
+                        "exportedName"
+                    ]
+
+
+            handler_artifact = handler_lookup.get(
+                (
+                    source_file,
+                    target_name,
+                )
+            )
+
+            if not handler_artifact:
+                continue
+
+
+            prefixes = (
+                mounted_prefixes_by_file.get(
+                    route_file
+                )
+            )
+
+            if prefixes:
+                effective_paths = [
+                    join_route_paths(
+                        prefix,
+                        reference["path"],
+                    )
+                    for prefix in prefixes
+                ]
+            else:
+                effective_paths = [
+                    reference["path"]
+                ]
+
+
+            for effective_path in effective_paths:
+
+                relationships.append(
+                    {
+                        "type": "HANDLED_BY",
+                        "confidence": "VERIFIED",
+
+                        "method": reference[
+                            "method"
+                        ],
+
+                        "path": normalize_path(
+                            effective_path
+                        ),
+
+                        "routeFile": route_file,
+                        "routeLine": reference[
+                            "line"
+                        ],
+
+                        "handler": (
+                            handler_artifact[
+                                "name"
+                            ]
+                        ),
+
+                        "handlerFile": (
+                            handler_artifact[
+                                "file"
+                            ]
+                        ),
+
+                        "handlerLine": (
+                            handler_artifact[
+                                "line"
+                            ]
+                        ),
+                    }
+                )
+
+
     comparison = compare_calls_and_routes(
         frontend_calls,
         backend_routes,
+    )
+
+    hollow_findings = detect_hollow_implementations(
+        contents,
+        starting_index=len(
+            comparison["findings"]
+        ) + 1,
+    )
+
+    comparison["findings"].extend(
+        hollow_findings
     )
 
 
@@ -1182,5 +1674,17 @@ def analyze_project(
 
         "resolvedMountedRouteCount": len(
             resolved_routes
+        ),
+
+        "handlerArtifacts": handler_artifacts,
+
+        "handlerArtifactCount": len(
+            handler_artifacts
+        ),
+
+        "relationships": relationships,
+
+        "relationshipCount": len(
+            relationships
         ),
     }
