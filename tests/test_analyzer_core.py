@@ -249,3 +249,38 @@ app.post("/api/register", (req, res) => {
 
     assert call["path"] == "/api/register"
     assert call["normalizedPath"] == "/api/register"
+
+
+def test_findings_have_canonical_evidence_schema(tmp_path):
+    project = make_project(tmp_path)
+
+    (project / "src" / "Missing.tsx").write_text(
+        'axios.get("/api/missing", {});\n'
+    )
+
+    result = analyze_project(project)
+
+    finding = next(
+        item
+        for item in result["findings"]
+        if item["category"] == "API_ROUTE_MISMATCH"
+        and item["frontend"]["path"] == "/api/missing"
+    )
+
+    assert finding["id"].startswith("F-")
+    assert finding["confidence"] == "VERIFIED"
+
+    assert finding["expected"]["method"] == "GET"
+    assert finding["expected"]["path"] == "/api/missing"
+
+    assert finding["observed"]["kind"] == "NO_COMPATIBLE_ROUTE"
+
+    assert isinstance(finding["evidence"], list)
+    assert len(finding["evidence"]) >= 1
+
+    evidence = finding["evidence"][0]
+
+    assert evidence["role"] == "FRONTEND_REQUEST"
+    assert evidence["file"].endswith("Missing.tsx")
+    assert evidence["line"] >= 1
+    assert "axios.get" in evidence["snippet"]

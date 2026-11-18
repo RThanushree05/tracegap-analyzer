@@ -726,6 +726,22 @@ def find_related_route(
 # CROSS-LAYER MATCHING
 # ---------------------------------------------------------
 
+def make_evidence(
+    artifact: dict,
+    role: str
+) -> dict:
+    """Convert an extracted artifact into canonical evidence."""
+
+    return {
+        "role": role,
+        "file": artifact.get("file"),
+        "line": artifact.get("line"),
+        "snippet": artifact.get("snippet"),
+        "method": artifact.get("method"),
+        "path": artifact.get("path"),
+    }
+
+
 def compare_calls_and_routes(
     frontend_calls: list[dict],
     backend_routes: list[dict]
@@ -753,12 +769,14 @@ def compare_calls_and_routes(
         for route in backend_routes:
             if (
                 request["method"] == route["method"]
-                and request["normalizedPath"] == route["normalizedPath"]
+                and request["normalizedPath"]
+                == route["normalizedPath"]
             ):
                 exact_match = route
                 break
 
         if exact_match:
+
             matched += 1
 
             matches.append(
@@ -770,27 +788,70 @@ def compare_calls_and_routes(
 
             continue
 
+
+        # -------------------------------------------------
+        # API-002: path exists, HTTP method differs
+        # -------------------------------------------------
+
         method_mismatch = None
 
         for route in backend_routes:
             if (
-                request["normalizedPath"] == route["normalizedPath"]
-                and request["method"] != route["method"]
+                request["normalizedPath"]
+                == route["normalizedPath"]
+                and request["method"]
+                != route["method"]
             ):
                 method_mismatch = route
                 break
 
         if method_mismatch:
+
+            finding_id = (
+                f"F-{len(findings) + 1:03d}"
+            )
+
             findings.append(
                 {
-                    "ruleId": RULE_IDS["HTTP_METHOD_MISMATCH"],
+                    # New canonical fields
+                    "id": finding_id,
+                    "ruleId": RULE_IDS[
+                        "HTTP_METHOD_MISMATCH"
+                    ],
                     "category": "HTTP_METHOD_MISMATCH",
                     "severity": "HIGH",
+                    "confidence": "VERIFIED",
                     "status": "VERIFIED_MISMATCH",
+
                     "message": (
-                        "The API path exists, but the frontend "
-                        "and backend use different HTTP methods."
+                        "The API path exists, but the "
+                        "frontend and backend use different "
+                        "HTTP methods."
                     ),
+
+                    "expected": {
+                        "method": request["method"],
+                        "path": request["path"],
+                    },
+
+                    "observed": {
+                        "kind": "HTTP_METHOD_MISMATCH",
+                        "method": method_mismatch["method"],
+                        "path": method_mismatch["path"],
+                    },
+
+                    "evidence": [
+                        make_evidence(
+                            request,
+                            "FRONTEND_REQUEST",
+                        ),
+                        make_evidence(
+                            method_mismatch,
+                            "BACKEND_ROUTE",
+                        ),
+                    ],
+
+                    # Existing fields retained for UI
                     "frontend": request,
                     "backend": method_mismatch,
                 }
@@ -798,25 +859,84 @@ def compare_calls_and_routes(
 
             continue
 
+
+        # -------------------------------------------------
+        # API-001: no compatible local backend route
+        # -------------------------------------------------
+
         related = find_related_route(
             request,
-            backend_routes
+            backend_routes,
+        )
+
+        evidence = [
+            make_evidence(
+                request,
+                "FRONTEND_REQUEST",
+            )
+        ]
+
+        observed = {
+            "kind": "NO_COMPATIBLE_ROUTE",
+        }
+
+        if related and related.get("route"):
+
+            candidate = related["route"]
+
+            evidence.append(
+                make_evidence(
+                    candidate,
+                    "RELATED_BACKEND_ROUTE",
+                )
+            )
+
+            observed["candidate"] = {
+                "method": candidate.get("method"),
+                "path": candidate.get("path"),
+                "similarity": related.get(
+                    "similarity"
+                ),
+            }
+
+
+        finding_id = (
+            f"F-{len(findings) + 1:03d}"
         )
 
         finding = {
-            "ruleId": RULE_IDS["API_ROUTE_MISMATCH"],
+            # Canonical fields
+            "id": finding_id,
+            "ruleId": RULE_IDS[
+                "API_ROUTE_MISMATCH"
+            ],
             "category": "API_ROUTE_MISMATCH",
             "severity": "HIGH",
+            "confidence": "VERIFIED",
             "status": "VERIFIED_MISMATCH",
+
             "message": (
-                "The frontend makes an API request for which "
-                "no exact backend route was discovered."
+                "The frontend makes an API request for "
+                "which no compatible backend route was "
+                "discovered."
             ),
+
+            "expected": {
+                "method": request["method"],
+                "path": request["path"],
+            },
+
+            "observed": observed,
+
+            "evidence": evidence,
+
+            # Existing fields retained for the UI
             "frontend": request,
             "possibleRelatedRoute": related,
         }
 
         findings.append(finding)
+
 
     return {
         "matched": matched,
@@ -826,6 +946,8 @@ def compare_calls_and_routes(
         "externalRequests": external_requests,
         "unresolvedRequests": unresolved_requests,
     }
+
+
 # ---------------------------------------------------------
 # MAIN PROJECT ANALYSIS FUNCTION
 # ---------------------------------------------------------
