@@ -1,10 +1,16 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 from zipfile import ZipFile, BadZipFile
 import shutil
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from analyzer import analyze_project
+from analyzer import (
+    CAPABILITIES,
+    ENGINE_VERSION,
+    analyze_project,
+    walk_project,
+)
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -12,16 +18,20 @@ from fastapi.staticfiles import StaticFiles
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
+
 app = FastAPI(
     title="Application Integrity Analyzer",
-    version="0.2.0"
+    version=ENGINE_VERSION
 )
 
-app.mount(
-    "/static",
-    StaticFiles(directory=STATIC_DIR),
-    name="static"
-)
+# The original single-page UI stays available at /static as a fallback.
+if STATIC_DIR.is_dir():
+
+    app.mount(
+        "/static",
+        StaticFiles(directory=STATIC_DIR),
+        name="static"
+    )
 
 
 # ---------------------------------------------------------
@@ -64,9 +74,16 @@ SOURCE_CODE_EXTENSIONS = {
 }
 
 
-@app.get("/")
-def home():
-    return FileResponse(STATIC_DIR / "index.html")
+# ---------------------------------------------------------
+# ENGINE STATUS AND CAPABILITIES (used by the UI)
+# ---------------------------------------------------------
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        **CAPABILITIES,
+    }
 
 
 # ---------------------------------------------------------
@@ -187,31 +204,16 @@ def inspect_file(path: Path) -> dict:
 # COLLECT ALL PROJECT FILES
 # ---------------------------------------------------------
 
-# ---------------------------------------------------------
-# COLLECT ALL PROJECT FILES
-# ---------------------------------------------------------
-
 def collect_project_files(
-    project_dir: Path
+    project_dir: Path,
+    paths: list[Path]
 ) -> list[dict]:
 
     files = []
 
-    for path in sorted(project_dir.rglob("*")):
+    for path in paths:
 
         if not path.is_file():
-            continue
-
-        relative_parts = (
-            path
-            .relative_to(project_dir)
-            .parts
-        )
-
-        if (
-            "__MACOSX" in relative_parts
-            or path.name.startswith("._")
-        ):
             continue
 
         relative_path = (
@@ -234,6 +236,7 @@ def collect_project_files(
         )
 
     return files
+
 
 # ---------------------------------------------------------
 # PROJECT UPLOAD ENDPOINT
@@ -314,12 +317,27 @@ async def upload_project(
             )
 
 
-        # Inspect project files
+        # Inspect project files (dependency and build folders are skipped)
 
-        files = collect_project_files(
+        started = perf_counter()
+
+        paths, ignored = walk_project(
             extract_dir
         )
-        analysis = analyze_project(extract_dir)
+
+        files = collect_project_files(
+            extract_dir,
+            paths
+        )
+
+        analysis = analyze_project(
+            extract_dir,
+            paths
+        )
+
+        analysis_ms = round(
+            (perf_counter() - started) * 1000
+        )
 
         extensions = {}
 
@@ -365,6 +383,8 @@ async def upload_project(
 
             "status": "received",
 
+            "engineVersion": ENGINE_VERSION,
+
             "projectName": Path(
                 file.filename
             ).stem,
@@ -379,9 +399,22 @@ async def upload_project(
 
             "languages": languages,
 
+            "ignored": ignored,
+
+            "analysisMs": analysis_ms,
+
             "files": files[:200],
             "analysis": analysis,
 
             "message":
                 "Project uploaded, extracted and source files inspected successfully."
         }
+
+
+# ---------------------------------------------------------
+# USER INTERFACE
+# ---------------------------------------------------------
+
+@app.get("/")
+def home():
+    return FileResponse(STATIC_DIR / "index.html")
