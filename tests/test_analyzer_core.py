@@ -77,11 +77,175 @@ def test_evidence_snippet_is_the_source_line(tmp_path):
 
 def test_findings_carry_a_stable_rule_id(tmp_path):
     project = make_project(tmp_path)
-    (project / "src" / "Other.tsx").write_text('axios.post("/api/users", {});\n')
-    (project / "src" / "Lost.tsx").write_text('axios.get("/nowhere", {});\n')
+
+    (project / "src" / "Other.tsx").write_text(
+        'axios.post("/api/users", {});\n'
+    )
+
+    (project / "src" / "Lost.tsx").write_text(
+        'axios.get("/nowhere", {});\n'
+    )
 
     result = analyze_project(project)
 
-    by_category = {f["category"]: f["ruleId"] for f in result["findings"]}
-    assert by_category["HTTP_METHOD_MISMATCH"] == RULE_IDS["HTTP_METHOD_MISMATCH"]
-    assert by_category["API_ROUTE_MISMATCH"] == RULE_IDS["API_ROUTE_MISMATCH"]
+    by_category = {
+        f["category"]: f["ruleId"]
+        for f in result["findings"]
+    }
+
+    assert (
+        by_category["HTTP_METHOD_MISMATCH"]
+        == RULE_IDS["HTTP_METHOD_MISMATCH"]
+    )
+
+    assert (
+        by_category["API_ROUTE_MISMATCH"]
+        == RULE_IDS["API_ROUTE_MISMATCH"]
+    )
+
+
+def test_mounted_router_resolves_effective_path(tmp_path):
+    project = tmp_path / "project"
+
+    frontend = project / "frontend"
+    routes = project / "backend" / "routes"
+
+    frontend.mkdir(parents=True)
+    routes.mkdir(parents=True)
+
+    (frontend / "Register.jsx").write_text(
+        '''
+import axios from "axios";
+
+export async function registerUser(data) {
+    return axios.post("/api/auth/register", data);
+}
+'''
+    )
+
+    (project / "backend" / "server.js").write_text(
+        '''
+const express = require("express");
+const authRouter = require("./routes/authRoutes");
+
+const app = express();
+
+app.use("/api/auth", authRouter);
+'''
+    )
+
+    (routes / "authRoutes.js").write_text(
+        '''
+const express = require("express");
+const router = express.Router();
+
+router.post("/register", (req, res) => {
+    res.json({ success: true });
+});
+
+module.exports = router;
+'''
+    )
+
+    result = analyze_project(project)
+
+    assert result["frontendCallCount"] == 1
+    assert result["matched"] == 1
+    assert result["mismatched"] == 0
+
+    assert any(
+        route["normalizedPath"] == "/api/auth/register"
+        and route["method"] == "POST"
+        for route in result["backendRoutes"]
+    )
+
+def test_axios_instance_with_base_url_is_resolved(tmp_path):
+    project = tmp_path / "axios-instance"
+
+    frontend = project / "frontend"
+    backend = project / "backend"
+
+    frontend.mkdir(parents=True)
+    backend.mkdir(parents=True)
+
+    (frontend / "api.js").write_text(
+        '''
+import axios from "axios";
+
+const api = axios.create({
+    baseURL: "/api"
+});
+
+export async function register(data) {
+    return api.post("/register", data);
+}
+'''
+    )
+
+    (backend / "server.js").write_text(
+        '''
+const express = require("express");
+const app = express();
+
+app.post("/api/register", (req, res) => {
+    res.json({ success: true });
+});
+'''
+    )
+
+    result = analyze_project(project)
+
+    assert result["frontendCallCount"] == 1
+    assert result["matched"] == 1
+    assert result["mismatched"] == 0
+
+    call = result["frontendCalls"][0]
+
+    assert call["path"] == "/api/register"
+    assert call["normalizedPath"] == "/api/register"
+
+
+def test_axios_instance_with_base_url_is_resolved(tmp_path):
+    project = tmp_path / "axios-instance"
+
+    frontend = project / "frontend"
+    backend = project / "backend"
+
+    frontend.mkdir(parents=True)
+    backend.mkdir(parents=True)
+
+    (frontend / "api.js").write_text(
+        '''
+import axios from "axios";
+
+const api = axios.create({
+    baseURL: "/api"
+});
+
+export async function register(data) {
+    return api.post("/register", data);
+}
+'''
+    )
+
+    (backend / "server.js").write_text(
+        '''
+const express = require("express");
+const app = express();
+
+app.post("/api/register", (req, res) => {
+    res.json({ success: true });
+});
+'''
+    )
+
+    result = analyze_project(project)
+
+    assert result["frontendCallCount"] == 1
+    assert result["matched"] == 1
+    assert result["mismatched"] == 0
+
+    call = result["frontendCalls"][0]
+
+    assert call["path"] == "/api/register"
+    assert call["normalizedPath"] == "/api/register"

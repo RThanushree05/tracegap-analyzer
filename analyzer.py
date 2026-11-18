@@ -99,9 +99,9 @@ CAPABILITIES = {
         {"name": "Express route extraction (app.* and router.*)", "status": "implemented"},
         {"name": "Method + path matching with related-route suggestion", "status": "implemented"},
         {"name": "Dependency and build folders skipped", "status": "implemented"},
-        {"name": "Mounted router resolution (app.use prefix + router path)", "status": "planned"},
-        {"name": "Path parameter normalization (:id and ${id})", "status": "planned"},
-        {"name": "axios baseURL and axios.create instances", "status": "planned"},
+        {"name": "Mounted router resolution (app.use prefix + router path)", "status": "implemented"},
+        {"name": "Path parameter normalization (:id and ${id})", "status": "implemented"},
+        {"name": "axios.create instances with literal baseURL", "status": "implemented"},
         {"name": "UNRESOLVED result for dynamic URLs", "status": "planned"},
         {"name": "Syntax-aware parsing (Tree-sitter)", "status": "planned"},
         {"name": "Handler to database mapping", "status": "planned"},
@@ -144,6 +144,46 @@ BACKEND_ROUTE_PATTERN = re.compile(
     r"""(?:app|router)\.
         (get|post|put|delete|patch)
         \s*\(\s*
+        ["'`]([^"'`]+)["'`]""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+
+# Local module imports used by mounted Express routers.
+COMMONJS_IMPORT_PATTERN = re.compile(
+    r"""(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*
+        require\(\s*["']([^"']+)["']\s*\)""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+ES_IMPORT_PATTERN = re.compile(
+    r"""import\s+([A-Za-z_$][\w$]*)\s+from\s*
+        ["']([^"']+)["']""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+ROUTER_MOUNT_PATTERN = re.compile(
+    r"""(?:app|router)\.use\s*\(\s*
+        ["'`]([^"'`]+)["'`]\s*,\s*
+        ([A-Za-z_$][\w$]*)""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+
+AXIOS_CREATE_PATTERN = re.compile(
+    r"""(?:const|let|var)\s+
+        ([A-Za-z_$][\w$]*)\s*=\s*
+        axios\.create\s*
+        \(\s*\{
+        (?P<body>.*?)
+        \}\s*\)""",
+    re.IGNORECASE | re.VERBOSE | re.DOTALL,
+)
+
+AXIOS_BASE_URL_PATTERN = re.compile(
+    r"""baseURL\s*:\s*
         ["'`]([^"'`]+)["'`]""",
     re.IGNORECASE | re.VERBOSE,
 )
@@ -325,8 +365,13 @@ def extract_frontend_calls(
 
     calls = []
 
-    # Detect Axios calls
+    # -----------------------------------------------------
+    # Direct axios calls:
+    # axios.get("/api/users")
+    # -----------------------------------------------------
+
     for match in AXIOS_PATTERN.finditer(content):
+
         method = match.group(1).upper()
         path = match.group(2)
 
@@ -336,15 +381,135 @@ def extract_frontend_calls(
                 "library": "axios",
                 "method": method,
                 "path": path,
+                "scope": classify_request_path(path),
                 "normalizedPath": normalize_path(path),
                 "file": file_path,
-                "line": get_line_number(content, match.start()),
-                "snippet": get_line_text(content, match.start()),
+                "line": get_line_number(
+                    content,
+                    match.start(),
+                ),
+                "snippet": get_line_text(
+                    content,
+                    match.start(),
+                ),
             }
         )
 
-    # Detect fetch() calls
+
+    # -----------------------------------------------------
+    # axios.create() instances:
+    #
+    # const api = axios.create({
+    #     baseURL: "/api"
+    # });
+    #
+    # api.post("/register")
+    # ->
+    # POST /api/register
+    # -----------------------------------------------------
+
+    axios_instances = {}
+
+    for create_match in AXIOS_CREATE_PATTERN.finditer(
+        content
+    ):
+
+        instance_name = create_match.group(1)
+        body = create_match.group("body") or ""
+
+        base_match = AXIOS_BASE_URL_PATTERN.search(
+            body
+        )
+
+        if not base_match:
+            continue
+
+        axios_instances[instance_name] = (
+            base_match.group(1)
+        )
+
+
+    for instance_name, base_url in axios_instances.items():
+
+        instance_pattern = re.compile(
+            r"\b"
+            + re.escape(instance_name)
+            + r"""\.(get|post|put|delete|patch)
+                \s*\(\s*
+                ["'`]([^"'`]+)["'`]""",
+            re.IGNORECASE | re.VERBOSE,
+        )
+
+        for match in instance_pattern.finditer(
+            content
+        ):
+
+            method = match.group(1).upper()
+            request_path = match.group(2)
+
+            # An absolute URL overrides axios baseURL.
+            if (
+                request_path.startswith("http://")
+                or request_path.startswith("https://")
+            ):
+                effective_path = request_path
+
+            elif base_url.endswith("/") and request_path.startswith("/"):
+                effective_path = (
+                    base_url.rstrip("/")
+                    + request_path
+                )
+
+            elif (
+                not base_url.endswith("/")
+                and not request_path.startswith("/")
+            ):
+                effective_path = (
+                    base_url
+                    + "/"
+                    + request_path
+                )
+
+            else:
+                effective_path = (
+                    base_url
+                    + request_path
+                )
+
+            calls.append(
+                {
+                    "type": "frontend_request",
+                    "library": "axios_instance",
+                    "instance": instance_name,
+                    "baseURL": base_url,
+                    "method": method,
+                    "path": effective_path,
+                    "originalPath": request_path,
+                    "scope": classify_request_path(
+                        effective_path
+                    ),
+                    "normalizedPath": normalize_path(
+                        effective_path
+                    ),
+                    "file": file_path,
+                    "line": get_line_number(
+                        content,
+                        match.start(),
+                    ),
+                    "snippet": get_line_text(
+                        content,
+                        match.start(),
+                    ),
+                }
+            )
+
+
+    # -----------------------------------------------------
+    # fetch()
+    # -----------------------------------------------------
+
     for match in FETCH_PATTERN.finditer(content):
+
         path = match.group(1)
         rest = match.group("rest") or ""
 
@@ -361,10 +526,17 @@ def extract_frontend_calls(
                 "library": "fetch",
                 "method": method,
                 "path": path,
+                "scope": classify_request_path(path),
                 "normalizedPath": normalize_path(path),
                 "file": file_path,
-                "line": get_line_number(content, match.start()),
-                "snippet": get_line_text(content, match.start()),
+                "line": get_line_number(
+                    content,
+                    match.start(),
+                ),
+                "snippet": get_line_text(
+                    content,
+                    match.start(),
+                ),
             }
         )
 
@@ -399,6 +571,121 @@ def extract_backend_routes(
         )
 
     return routes
+
+
+def join_route_paths(prefix: str, route_path: str) -> str:
+    """Join an Express mount prefix with a child router path."""
+
+    prefix = prefix.strip() or "/"
+    route_path = route_path.strip() or "/"
+
+    if not prefix.startswith("/"):
+        prefix = "/" + prefix
+
+    if not route_path.startswith("/"):
+        route_path = "/" + route_path
+
+    if prefix == "/":
+        return route_path
+
+    if route_path == "/":
+        return prefix
+
+    return prefix.rstrip("/") + "/" + route_path.lstrip("/")
+
+
+def extract_imports(content: str) -> dict[str, str]:
+    """Map router variables to their imported module paths."""
+
+    imports = {}
+
+    for match in COMMONJS_IMPORT_PATTERN.finditer(content):
+        imports[match.group(1)] = match.group(2)
+
+    for match in ES_IMPORT_PATTERN.finditer(content):
+        imports[match.group(1)] = match.group(2)
+
+    return imports
+
+
+def extract_router_mounts(content: str) -> list[dict]:
+    """Extract app.use('/prefix', routerVariable) relationships."""
+
+    mounts = []
+
+    for match in ROUTER_MOUNT_PATTERN.finditer(content):
+        mounts.append(
+            {
+                "prefix": match.group(1),
+                "routerVar": match.group(2),
+                "line": get_line_number(content, match.start()),
+                "snippet": get_line_text(content, match.start()),
+            }
+        )
+
+    return mounts
+
+
+def resolve_local_module(
+    project_dir: Path,
+    importer_file: str,
+    specifier: str,
+    known_files: set[str],
+) -> str | None:
+    """Resolve local JS/TS imports such as ./routes/authRoutes."""
+
+    if not specifier.startswith("."):
+        return None
+
+    project_root = project_dir.resolve()
+
+    importer = project_root / importer_file
+
+    base = importer.parent / specifier
+
+    candidates = []
+
+    if base.suffix:
+        candidates.append(base)
+
+    else:
+        for extension in (
+            ".js",
+            ".jsx",
+            ".ts",
+            ".tsx",
+        ):
+            candidates.append(
+                base.with_suffix(extension)
+            )
+
+        for extension in (
+            ".js",
+            ".jsx",
+            ".ts",
+            ".tsx",
+        ):
+            candidates.append(
+                base / f"index{extension}"
+            )
+
+    for candidate in candidates:
+
+        try:
+            relative = (
+                candidate.resolve()
+                .relative_to(project_root)
+                .as_posix()
+            )
+
+        except ValueError:
+            continue
+
+        if relative in known_files:
+            return relative
+
+    return None
+
 
 # ---------------------------------------------------------
 # FIND POSSIBLY RELATED BACKEND ROUTE
@@ -547,27 +834,21 @@ def analyze_project(
     project_dir: Path,
     files: list[Path] | None = None
 ) -> dict:
-    """Analyze a project folder.
-
-    `files` may be passed when the caller has already walked the project
-    (see `walk_project`), which avoids walking it twice.
-    """
+    """Analyze project source and resolve supported router mounts."""
 
     frontend_calls = []
-    backend_routes = []
 
     if files is None:
         files, _ = walk_project(project_dir)
+
+    contents = {}
 
     for path in files:
 
         if not path.is_file():
             continue
 
-        if (
-            path.suffix.lower()
-            not in JS_EXTENSIONS
-        ):
+        if path.suffix.lower() not in JS_EXTENSIONS:
             continue
 
         try:
@@ -575,6 +856,7 @@ def analyze_project(
                 encoding="utf-8",
                 errors="replace"
             )
+
         except Exception:
             continue
 
@@ -584,54 +866,199 @@ def analyze_project(
             .as_posix()
         )
 
+        contents[relative_path] = content
+
+
+    raw_routes_by_file = {}
+    imports_by_file = {}
+    mounts_by_file = {}
+
+
+    for relative_path, content in contents.items():
+
         frontend_calls.extend(
             extract_frontend_calls(
                 content,
-                relative_path
+                relative_path,
             )
         )
 
-        backend_routes.extend(
+        raw_routes_by_file[relative_path] = (
             extract_backend_routes(
                 content,
-                relative_path
+                relative_path,
             )
         )
+
+        imports_by_file[relative_path] = (
+            extract_imports(content)
+        )
+
+        mounts_by_file[relative_path] = (
+            extract_router_mounts(content)
+        )
+
+
+    known_files = set(contents)
+
+    mounted_child_files = set()
+
+    resolved_routes = []
+
+
+    for mount_file, mounts in mounts_by_file.items():
+
+        imports = imports_by_file.get(
+            mount_file,
+            {},
+        )
+
+        for mount in mounts:
+
+            specifier = imports.get(
+                mount["routerVar"]
+            )
+
+            if not specifier:
+                continue
+
+            child_file = resolve_local_module(
+                project_dir,
+                mount_file,
+                specifier,
+                known_files,
+            )
+
+            if not child_file:
+                continue
+
+            child_routes = raw_routes_by_file.get(
+                child_file,
+                [],
+            )
+
+            if not child_routes:
+                continue
+
+            mounted_child_files.add(
+                child_file
+            )
+
+            for child_route in child_routes:
+
+                effective_path = join_route_paths(
+                    mount["prefix"],
+                    child_route["path"],
+                )
+
+                resolved_route = dict(
+                    child_route
+                )
+
+                resolved_route["originalPath"] = (
+                    child_route["path"]
+                )
+
+                resolved_route["path"] = (
+                    effective_path
+                )
+
+                resolved_route["normalizedPath"] = (
+                    normalize_path(
+                        effective_path
+                    )
+                )
+
+                resolved_route[
+                    "resolvedFromMount"
+                ] = True
+
+                resolved_route[
+                    "mountPrefix"
+                ] = mount["prefix"]
+
+                resolved_route[
+                    "mountFile"
+                ] = mount_file
+
+                resolved_route[
+                    "mountLine"
+                ] = mount["line"]
+
+                resolved_routes.append(
+                    resolved_route
+                )
+
+
+    backend_routes = []
+
+    for relative_path, routes in raw_routes_by_file.items():
+
+        if relative_path in mounted_child_files:
+            continue
+
+        backend_routes.extend(
+            routes
+        )
+
+    backend_routes.extend(
+        resolved_routes
+    )
+
 
     comparison = compare_calls_and_routes(
         frontend_calls,
-        backend_routes
+        backend_routes,
     )
 
+
     return {
-    "frontendCalls": frontend_calls,
-    "backendRoutes": backend_routes,
-
-    "frontendCallCount": len(frontend_calls),
-    "backendRouteCount": len(backend_routes),
-
-    "matched": comparison["matched"],
-    "mismatched": comparison["mismatched"],
-
-    "findings": comparison["findings"],
-    "matches": comparison["matches"],
-
-    "externalRequests": comparison["externalRequests"],
-    "externalRequestCount": len(
-        comparison["externalRequests"]
-    ),
-
-    "unresolvedRequests": comparison["unresolvedRequests"],
-    "unresolvedRequestCount": len(
-        comparison["unresolvedRequests"]
-    ),
-
         "frontendCalls": frontend_calls,
         "backendRoutes": backend_routes,
-        "frontendCallCount": len(frontend_calls),
-        "backendRouteCount": len(backend_routes),
+
+        "frontendCallCount": len(
+            frontend_calls
+        ),
+
+        "backendRouteCount": len(
+            backend_routes
+        ),
+
         "matched": comparison["matched"],
-        "mismatched": comparison["mismatched"],
-        "findings": comparison["findings"],
-        "matches": comparison["matches"],
+
+        "mismatched": comparison[
+            "mismatched"
+        ],
+
+        "findings": comparison[
+            "findings"
+        ],
+
+        "matches": comparison[
+            "matches"
+        ],
+
+        "externalRequests": comparison[
+            "externalRequests"
+        ],
+
+        "externalRequestCount": len(
+            comparison[
+                "externalRequests"
+            ]
+        ),
+
+        "unresolvedRequests": comparison[
+            "unresolvedRequests"
+        ],
+
+        "unresolvedRequestCount": len(
+            comparison[
+                "unresolvedRequests"
+            ]
+        ),
+
+        "resolvedMountedRouteCount": len(
+            resolved_routes
+        ),
     }
