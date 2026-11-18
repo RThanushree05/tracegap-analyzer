@@ -251,6 +251,35 @@ NAMED_ES_IMPORT_PATTERN = re.compile(
 )
 
 
+
+DEFAULT_REQUIRE_PATTERN = re.compile(
+    r"""(?:const|let|var)\s+
+        ([A-Za-z_$][\w$]*)\s*=\s*
+        require\(\s*["']([^"']+)["']\s*\)
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+DEFAULT_ES_IMPORT_PATTERN = re.compile(
+    r"""import\s+
+        ([A-Za-z_$][\w$]*)\s+
+        from\s+
+        ["']([^"']+)["']
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+FUNCTION_HEADER_PATTERN = re.compile(
+    r"""(?:async\s+)?
+        function\s+
+        ([A-Za-z_$][\w$]*)
+        \s*\([^)]*\)
+        \s*\{
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
 # ---------------------------------------------------------
 # HELPER FUNCTIONS
 # ---------------------------------------------------------
@@ -1168,17 +1197,65 @@ def extract_named_route_handlers(
     return handlers
 
 
+def find_matching_brace(
+    content: str,
+    opening_position: int,
+) -> int | None:
+    """Return the matching closing brace for a function body."""
+
+    depth = 0
+
+    for index in range(
+        opening_position,
+        len(content),
+    ):
+        char = content[index]
+
+        if char == "{":
+            depth += 1
+
+        elif char == "}":
+            depth -= 1
+
+            if depth == 0:
+                return index
+
+    return None
+
+
 def extract_handler_artifacts(
     content: str,
     file_path: str,
 ) -> list[dict]:
-    """Extract named function declarations."""
+    """Extract named functions and retain their bodies."""
 
     artifacts = []
 
-    for match in FUNCTION_DECLARATION_PATTERN.finditer(
+    for match in FUNCTION_HEADER_PATTERN.finditer(
         content
     ):
+        opening_brace = content.find(
+            "{",
+            match.start(),
+            match.end(),
+        )
+
+        if opening_brace == -1:
+            continue
+
+        closing_brace = find_matching_brace(
+            content,
+            opening_brace,
+        )
+
+        if closing_brace is None:
+            continue
+
+        body = content[
+            opening_brace + 1:
+            closing_brace
+        ]
+
         artifacts.append(
             {
                 "type": "FUNCTION",
@@ -1192,10 +1269,35 @@ def extract_handler_artifacts(
                     content,
                     match.start(),
                 ),
+                "body": body,
             }
         )
 
     return artifacts
+
+
+def extract_default_module_imports(
+    content: str,
+) -> dict[str, str]:
+    """Map imported module aliases to local module specifiers."""
+
+    imports = {}
+
+    for match in DEFAULT_REQUIRE_PATTERN.finditer(
+        content
+    ):
+        imports[
+            match.group(1)
+        ] = match.group(2)
+
+    for match in DEFAULT_ES_IMPORT_PATTERN.finditer(
+        content
+    ):
+        imports[
+            match.group(1)
+        ] = match.group(2)
+
+    return imports
 
 
 def extract_named_handler_imports(
@@ -1321,6 +1423,7 @@ def analyze_project(
 
     route_handlers_by_file = {}
     handler_imports_by_file = {}
+    module_imports_by_file = {}
     handler_artifacts = []
 
 
@@ -1357,6 +1460,12 @@ def analyze_project(
 
         handler_imports_by_file[relative_path] = (
             extract_named_handler_imports(
+                content
+            )
+        )
+
+        module_imports_by_file[relative_path] = (
+            extract_default_module_imports(
                 content
             )
         )
@@ -1609,6 +1718,229 @@ def analyze_project(
                 )
 
 
+    # -----------------------------------------------------
+    # DIGITAL TWIN V0.1
+    # Handler -> Service -> Model
+    # -----------------------------------------------------
+
+    service_artifacts = []
+    model_artifacts = []
+
+    function_lookup = {
+        (
+            artifact["file"],
+            artifact["name"],
+        ): artifact
+        for artifact in handler_artifacts
+    }
+
+    # -----------------------------------------------------
+    # Handler / Function -> Service
+    #
+    # Scan every discovered function independently.
+    # A route relationship is NOT required.
+    # -----------------------------------------------------
+
+    for function_artifact in handler_artifacts:
+
+        source_file = function_artifact["file"]
+        function_name = function_artifact["name"]
+
+        body = function_artifact.get(
+            "body",
+            "",
+        )
+
+        imports = module_imports_by_file.get(
+            source_file,
+            {},
+        )
+
+        for alias, specifier in imports.items():
+
+            normalized_specifier = (
+                specifier.replace("\\", "/")
+            )
+
+            if (
+                "/services/" not in normalized_specifier
+                and not normalized_specifier.startswith(
+                    "../services/"
+                )
+                and not normalized_specifier.startswith(
+                    "./services/"
+                )
+            ):
+                continue
+
+            service_file = resolve_local_module(
+                project_dir,
+                source_file,
+                specifier,
+                known_files,
+            )
+
+            if not service_file:
+                continue
+
+            call_pattern = re.compile(
+                r"\b"
+                + re.escape(alias)
+                + r"\.([A-Za-z_$][\w$]*)\s*\("
+            )
+
+            for call in call_pattern.finditer(body):
+
+                service_method = call.group(1)
+
+                relationship = {
+                    "type": "CALLS_SERVICE",
+                    "confidence": "VERIFIED",
+                    "from": function_name,
+                    "fromFile": source_file,
+                    "service": alias,
+                    "method": service_method,
+                    "serviceFile": service_file,
+                }
+
+                if relationship not in relationships:
+                    relationships.append(
+                        relationship
+                    )
+
+                target = function_lookup.get(
+                    (
+                        service_file,
+                        service_method,
+                    )
+                )
+
+                if (
+                    target
+                    and target not in service_artifacts
+                ):
+                    service_artifacts.append(
+                        target
+                    )
+
+
+    # -----------------------------------------------------
+    # Function / Service -> Model / Persistence
+    #
+    # Again, scan independently. This allows TraceGap to
+    # understand a service file even if no route currently
+    # reaches it.
+    # -----------------------------------------------------
+
+    persistence_operations = (
+        "create",
+        "save",
+        "insertOne",
+        "insertMany",
+        "updateOne",
+        "updateMany",
+        "findOneAndUpdate",
+        "deleteOne",
+        "deleteMany",
+        "find",
+        "findOne",
+        "findById",
+    )
+
+
+    for function_artifact in handler_artifacts:
+
+        source_file = function_artifact[
+            "file"
+        ]
+
+        function_name = function_artifact[
+            "name"
+        ]
+
+        body = function_artifact.get(
+            "body",
+            "",
+        )
+
+        imports = module_imports_by_file.get(
+            source_file,
+            {},
+        )
+
+        for alias, specifier in imports.items():
+
+            normalized_specifier = (
+                specifier.replace("\\", "/")
+            )
+
+            if (
+                "/models/" not in normalized_specifier
+                and not normalized_specifier.startswith(
+                    "../models/"
+                )
+                and not normalized_specifier.startswith(
+                    "./models/"
+                )
+            ):
+                continue
+
+            model_file = resolve_local_module(
+                project_dir,
+                source_file,
+                specifier,
+                known_files,
+            )
+
+            if not model_file:
+                continue
+
+            operation_pattern = re.compile(
+                r"\b"
+                + re.escape(alias)
+                + r"\.("
+                + "|".join(
+                    re.escape(op)
+                    for op in persistence_operations
+                )
+                + r")\s*\("
+            )
+
+            for operation_match in (
+                operation_pattern.finditer(body)
+            ):
+
+                operation = (
+                    operation_match.group(1)
+                )
+
+                relationship = {
+                    "type": "PERSISTS_TO",
+                    "confidence": "VERIFIED",
+                    "from": function_name,
+                    "fromFile": source_file,
+                    "model": alias,
+                    "modelFile": model_file,
+                    "operation": operation,
+                }
+
+                if relationship not in relationships:
+                    relationships.append(
+                        relationship
+                    )
+
+                model_artifact = {
+                    "type": "MODEL",
+                    "name": alias,
+                    "file": model_file,
+                }
+
+                if model_artifact not in model_artifacts:
+                    model_artifacts.append(
+                        model_artifact
+                    )
+
+
     comparison = compare_calls_and_routes(
         frontend_calls,
         backend_routes,
@@ -1686,5 +2018,17 @@ def analyze_project(
 
         "relationshipCount": len(
             relationships
+        ),
+
+        "serviceArtifacts": service_artifacts,
+
+        "serviceArtifactCount": len(
+            service_artifacts
+        ),
+
+        "modelArtifacts": model_artifacts,
+
+        "modelArtifactCount": len(
+            model_artifacts
         ),
     }

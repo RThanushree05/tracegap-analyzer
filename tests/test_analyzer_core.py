@@ -474,3 +474,225 @@ module.exports = {
     assert handled_by["handler"] == "registerUser"
     assert handled_by["method"] == "POST"
     assert handled_by["path"] == "/api/register"
+
+
+def test_handler_calls_imported_service(tmp_path):
+    project = tmp_path / "service-chain"
+
+    controllers = project / "backend" / "controllers"
+    services = project / "backend" / "services"
+
+    controllers.mkdir(parents=True)
+    services.mkdir(parents=True)
+
+    (controllers / "authController.js").write_text(
+        '''
+const userService = require("../services/userService");
+
+async function registerUser(req, res) {
+    await userService.register(req.body);
+    res.json({ success: true });
+}
+'''
+    )
+
+    (services / "userService.js").write_text(
+        '''
+async function register(data) {
+    return data;
+}
+'''
+    )
+
+    result = analyze_project(project)
+
+    relation = next(
+        r
+        for r in result["relationships"]
+        if r["type"] == "CALLS_SERVICE"
+    )
+
+    assert relation["from"] == "registerUser"
+    assert relation["service"] == "userService"
+    assert relation["method"] == "register"
+    assert relation["serviceFile"].endswith(
+        "backend/services/userService.js"
+    )
+
+
+def test_service_persists_to_imported_model(tmp_path):
+    project = tmp_path / "persistence-chain"
+
+    services = project / "backend" / "services"
+    models = project / "backend" / "models"
+
+    services.mkdir(parents=True)
+    models.mkdir(parents=True)
+
+    (services / "userService.js").write_text(
+        '''
+const User = require("../models/User");
+
+async function register(data) {
+    return User.create(data);
+}
+'''
+    )
+
+    (models / "User.js").write_text(
+        '''
+module.exports = {};
+'''
+    )
+
+    result = analyze_project(project)
+
+    relation = next(
+        r
+        for r in result["relationships"]
+        if r["type"] == "PERSISTS_TO"
+    )
+
+    assert relation["from"] == "register"
+    assert relation["model"] == "User"
+    assert relation["operation"] == "create"
+    assert relation["modelFile"].endswith(
+        "backend/models/User.js"
+    )
+
+
+def test_unused_service_import_does_not_create_relationship(tmp_path):
+    project = tmp_path / "unused-service"
+
+    controllers = project / "backend" / "controllers"
+    services = project / "backend" / "services"
+
+    controllers.mkdir(parents=True)
+    services.mkdir(parents=True)
+
+    (controllers / "authController.js").write_text(
+        '''
+const auditService = require("../services/auditService");
+
+async function registerUser(req, res) {
+    res.json({ success: true });
+}
+'''
+    )
+
+    (services / "auditService.js").write_text(
+        '''
+async function writeLog(data) {
+    return data;
+}
+'''
+    )
+
+    result = analyze_project(project)
+
+    assert not any(
+        r["type"] == "CALLS_SERVICE"
+        and r.get("service") == "auditService"
+        for r in result["relationships"]
+    )
+
+
+def test_full_route_handler_service_model_chain(tmp_path):
+    project = tmp_path / "full-chain"
+
+    frontend = project / "frontend"
+    backend = project / "backend"
+    routes = backend / "routes"
+    controllers = backend / "controllers"
+    services = backend / "services"
+    models = backend / "models"
+
+    frontend.mkdir(parents=True)
+    routes.mkdir(parents=True)
+    controllers.mkdir(parents=True)
+    services.mkdir(parents=True)
+    models.mkdir(parents=True)
+
+    (frontend / "Register.jsx").write_text(
+        '''
+import axios from "axios";
+
+export async function register(data) {
+    return axios.post("/api/register", data);
+}
+'''
+    )
+
+    (backend / "server.js").write_text(
+        '''
+const express = require("express");
+const authRouter = require("./routes/authRoutes");
+
+const app = express();
+
+app.use("/api", authRouter);
+'''
+    )
+
+    (routes / "authRoutes.js").write_text(
+        '''
+const express = require("express");
+const router = express.Router();
+
+const {
+    registerUser
+} = require("../controllers/authController");
+
+router.post("/register", registerUser);
+
+module.exports = router;
+'''
+    )
+
+    (controllers / "authController.js").write_text(
+        '''
+const userService = require("../services/userService");
+
+async function registerUser(req, res) {
+    const user = await userService.register(req.body);
+    res.json({ success: true, user });
+}
+
+module.exports = {
+    registerUser
+};
+'''
+    )
+
+    (services / "userService.js").write_text(
+        '''
+const User = require("../models/User");
+
+async function register(data) {
+    return User.create(data);
+}
+
+module.exports = {
+    register
+};
+'''
+    )
+
+    (models / "User.js").write_text(
+        '''
+module.exports = {};
+'''
+    )
+
+    result = analyze_project(project)
+
+    assert result["matched"] == 1
+
+    relationship_types = {
+        relation["type"]
+        for relation in result["relationships"]
+    }
+
+    assert "HANDLED_BY" in relationship_types
+    assert "CALLS_SERVICE" in relationship_types
+    assert "PERSISTS_TO" in relationship_types
