@@ -1,0 +1,87 @@
+"""Unit tests for the analyzer behaviors the UI depends on."""
+
+from pathlib import Path
+
+from analyzer import RULE_IDS, analyze_project, walk_project
+
+CALL = 'axios.post("/api/ghost", {});\n'
+ROUTE = 'app.get("/api/ghost", (req, res) => res.json({}));\n'
+
+
+def make_project(tmp_path: Path) -> Path:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "Form.tsx").write_text(
+        'import axios from "axios";\n' + 'axios.post("/api/register", {});\n'
+    )
+    (tmp_path / "server.js").write_text(
+        'app.post("/api/register", (req, res) => res.json({}));\n'
+        'app.get("/api/users", (req, res) => res.json([]));\n'
+    )
+    return tmp_path
+
+
+def test_dependency_folders_are_not_analyzed(tmp_path):
+    project = make_project(tmp_path)
+    (project / "node_modules" / "lib").mkdir(parents=True)
+    (project / "node_modules" / "lib" / "index.js").write_text(CALL + ROUTE)
+    (project / "dist").mkdir()
+    (project / "dist" / "bundle.js").write_text(CALL)
+
+    result = analyze_project(project)
+
+    assert result["frontendCallCount"] == 1
+    assert result["backendRouteCount"] == 2
+    assert all("node_modules" not in c["file"] for c in result["frontendCalls"])
+
+
+def test_walk_reports_skipped_folder_counts(tmp_path):
+    project = make_project(tmp_path)
+    (project / "node_modules" / "a").mkdir(parents=True)
+    for name in ("one.js", "two.js", "three.json"):
+        (project / "node_modules" / "a" / name).write_text("x")
+
+    files, ignored = walk_project(project)
+
+    assert ignored == {"node_modules": 3}
+    assert all("node_modules" not in p.parts for p in files)
+
+
+def test_macosx_noise_is_skipped_silently(tmp_path):
+    project = make_project(tmp_path)
+    (project / "__MACOSX").mkdir()
+    (project / "__MACOSX" / "._Form.tsx").write_text("x")
+
+    _, ignored = walk_project(project)
+
+    assert ignored == {}
+
+
+def test_matched_calls_are_returned_with_their_route(tmp_path):
+    result = analyze_project(make_project(tmp_path))
+
+    assert result["matched"] == 1
+    assert len(result["matches"]) == 1
+    pair = result["matches"][0]
+    assert pair["frontend"]["path"] == "/api/register"
+    assert pair["backend"]["file"] == "server.js"
+
+
+def test_evidence_snippet_is_the_source_line(tmp_path):
+    result = analyze_project(make_project(tmp_path))
+
+    call = result["frontendCalls"][0]
+    route = result["backendRoutes"][0]
+    assert call["snippet"] == 'axios.post("/api/register", {});'
+    assert route["snippet"].startswith('app.post("/api/register"')
+
+
+def test_findings_carry_a_stable_rule_id(tmp_path):
+    project = make_project(tmp_path)
+    (project / "src" / "Other.tsx").write_text('axios.post("/api/users", {});\n')
+    (project / "src" / "Lost.tsx").write_text('axios.get("/nowhere", {});\n')
+
+    result = analyze_project(project)
+
+    by_category = {f["category"]: f["ruleId"] for f in result["findings"]}
+    assert by_category["HTTP_METHOD_MISMATCH"] == RULE_IDS["HTTP_METHOD_MISMATCH"]
+    assert by_category["API_ROUTE_MISMATCH"] == RULE_IDS["API_ROUTE_MISMATCH"]
